@@ -1,0 +1,128 @@
+name: Chromium hop
+run-name: ${{ inputs.correlation }}
+# A Chromium build that is longer than one job. Each hop compiles for a set time, hands its
+# encrypted build directory to a fresh runner, and the chain stops when the build is done.
+on:
+  workflow_dispatch:
+    inputs:
+      correlation:
+        description: the client's run id, used as the run name
+        required: true
+      version:
+        description: Chromium release tag
+        required: false
+        default: "158.0.8127.18"
+      targets:
+        description: ninja targets, space separated
+        required: false
+        default: "chrome"
+      package:
+        description: GN label whose runtime files are returned, or empty
+        required: false
+        default: "//chrome:chrome"
+      gn_args:
+        description: GN args, separated by semicolons
+        required: false
+        default: "is_debug=false;is_official_build=false;is_component_build=true;symbol_level=0;blink_symbol_level=0;v8_symbol_level=0;use_siso=false;use_remoteexec=false;treat_warnings_as_errors=false"
+      build_minutes:
+        description: compile minutes per hop, at most 270
+        required: false
+        default: "270"
+      patch:
+        description: patch for src/, age-encrypted to ENV_RECIPIENT, or empty
+        required: false
+        default: ""
+      resume_run:
+        description: id of an unfinished hop run to continue, or empty
+        required: false
+        default: ""
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: chromium-hop
+  cancel-in-progress: false
+jobs:
+  hop1:
+    uses: ./.github/workflows/chromium-hop-stage.yml
+    secrets: inherit
+    with:
+      stage: 1
+      last: false
+      version: ${{ inputs.version }}
+      targets: ${{ inputs.targets }}
+      package: ${{ inputs.package }}
+      gn_args: ${{ inputs.gn_args }}
+      build_minutes: ${{ inputs.build_minutes }}
+      patch: ${{ inputs.patch }}
+      resume_run: ${{ inputs.resume_run }}
+  hop2:
+    needs: hop1
+    if: needs.hop1.outputs.done == 'false'
+    uses: ./.github/workflows/chromium-hop-stage.yml
+    secrets: inherit
+    with:
+      stage: 2
+      last: false
+      version: ${{ inputs.version }}
+      targets: ${{ inputs.targets }}
+      package: ${{ inputs.package }}
+      gn_args: ${{ inputs.gn_args }}
+      build_minutes: ${{ inputs.build_minutes }}
+      patch: ${{ inputs.patch }}
+  hop3:
+    needs: hop2
+    if: needs.hop2.outputs.done == 'false'
+    uses: ./.github/workflows/chromium-hop-stage.yml
+    secrets: inherit
+    with:
+      stage: 3
+      last: false
+      version: ${{ inputs.version }}
+      targets: ${{ inputs.targets }}
+      package: ${{ inputs.package }}
+      gn_args: ${{ inputs.gn_args }}
+      build_minutes: ${{ inputs.build_minutes }}
+      patch: ${{ inputs.patch }}
+  hop4:
+    needs: hop3
+    if: needs.hop3.outputs.done == 'false'
+    uses: ./.github/workflows/chromium-hop-stage.yml
+    secrets: inherit
+    with:
+      stage: 4
+      last: false
+      version: ${{ inputs.version }}
+      targets: ${{ inputs.targets }}
+      package: ${{ inputs.package }}
+      gn_args: ${{ inputs.gn_args }}
+      build_minutes: ${{ inputs.build_minutes }}
+      patch: ${{ inputs.patch }}
+  hop5:
+    needs: hop4
+    if: needs.hop4.outputs.done == 'false'
+    uses: ./.github/workflows/chromium-hop-stage.yml
+    secrets: inherit
+    with:
+      stage: 5
+      last: false
+      version: ${{ inputs.version }}
+      targets: ${{ inputs.targets }}
+      package: ${{ inputs.package }}
+      gn_args: ${{ inputs.gn_args }}
+      build_minutes: ${{ inputs.build_minutes }}
+      patch: ${{ inputs.patch }}
+  hop6:
+    needs: hop5
+    if: needs.hop5.outputs.done == 'false'
+    uses: ./.github/workflows/chromium-hop-stage.yml
+    secrets: inherit
+    with:
+      stage: 6
+      last: true
+      version: ${{ inputs.version }}
+      targets: ${{ inputs.targets }}
+      package: ${{ inputs.package }}
+      gn_args: ${{ inputs.gn_args }}
+      build_minutes: ${{ inputs.build_minutes }}
+      patch: ${{ inputs.patch }}

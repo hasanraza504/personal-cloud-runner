@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# chromium-hop: build Chromium for Linux on GitHub runners, moving to a fresh runner before the
+# job limit and stopping when the build is done.
+#   chromium-hop start [--version V] [--targets "chrome"] [--package LABEL|none] [--minutes N]
+#                      [--patch FILE] [--gn-args "a=b;c=d"] [--resume RUN_ID]
+#   chromium-hop status [RUN_ID]
+#   chromium-hop logs RUN_ID
+#   chromium-hop fetch RUN_ID DIR
+set -euo pipefail
+R=hasanraza504/personal-cloud-runner
+GH_TOKEN=$(gh auth token -u hasanraza504); export GH_TOKEN
+die() { echo "chromium-hop: $*" >&2; exit 2; }
+cmd=${1:-}; shift || true
+case "$cmd" in
+  start)
+    id="hop-$(date -u +%Y%m%d-%H%M%S)-$RANDOM"; f=(-f "correlation=$id")
+    while [ $# -gt 0 ]; do
+      [ $# -ge 2 ] || die "$1 needs a value"
+      case "$1" in
+        --version) f+=(-f "version=$2");; --targets) f+=(-f "targets=$2");;
+        --package) [ "$2" = none ] && f+=(-f "package=") || f+=(-f "package=$2");;
+        --minutes) f+=(-f "build_minutes=$2");; --gn-args) f+=(-f "gn_args=$2");;
+        --resume) f+=(-f "resume_run=$2");;
+        --patch)
+          [ -s "$2" ] || die "no patch in $2"
+          p=$(age -a -r "$(gh variable get ENV_RECIPIENT -R "$R")" < "$2")
+          [ ${#p} -lt 60000 ] || die "the patch is too large to send (about 44 KB at most)"
+          f+=(-f "patch=$p");;
+        *) die "unknown option $1";;
+      esac; shift 2
+    done
+    gh workflow run chromium-hop.yml -R "$R" "${f[@]}" >/dev/null
+    for _ in $(seq 20); do
+      n=$(gh run list -R "$R" -w chromium-hop.yml -L 10 --json databaseId,displayTitle -q ".[]|select(.displayTitle==\"$id\")|.databaseId")
+      [ -n "$n" ] && { echo "$n"; exit 0; }; sleep 3
+    done; die "dispatched $id, but the run has not appeared";;
+  status)
+    if [ $# = 0 ]; then gh run list -R "$R" -w chromium-hop.yml -L 10
+    else gh run view "$1" -R "$R" --json status,conclusion,jobs -q '"\(.status) \(.conclusion)", (.jobs[]|"  \(.name): \(.status) \(.conclusion)")'; fi;;
+  logs) [ $# = 1 ] || die "logs RUN_ID"; exec cloud-run logs "$1" --runner personal;;
+  fetch)
+    [ $# = 2 ] || die "fetch RUN_ID DIR"; mkdir -p "$2"; t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+    gh run download "$1" -R "$R" -n hop-build -D "$t"
+    age -d -i /root/.config/cloud-runner/personal.agekey "$t/build.tar.zst.age" | zstd -d | tar -xf - -C "$2"
+    echo "unpacked into $2";;
+  *) sed -n '2,9p' "$0"; exit 2;;
+esac

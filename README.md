@@ -78,3 +78,10 @@ Successful jobs fetch only their expected result shards. Private logs are fetche
 shards, or explicitly with `--logs` / `cloud-run logs RUN_ID`. When enabled, cache mirroring
 fetches only the exact shard names used by the current run. Failed downloads are checked and retried; disk
 space errors stop with a clear message, and partially authenticated results are never published.
+
+## Chromium hop
+
+`client/chromium-hop` builds Chromium for Linux when the build is longer than one job. Each hop
+compiles for a set time, encrypts the build directory, and hands it to a fresh runner. The chain
+is at most six hops and stops as soon as the build finishes or fails. An unfinished build can be
+continued with `--resume RUN_ID` within two days, with the same version, GN args and patch.

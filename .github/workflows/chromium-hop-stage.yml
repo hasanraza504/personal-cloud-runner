@@ -1,0 +1,223 @@
+name: Chromium hop stage
+on:
+  workflow_call:
+    inputs:
+      stage: { type: number, required: true }
+      last: { type: boolean, required: true }
+      version: { type: string, required: false, default: "" }
+      targets: { type: string, required: false, default: "" }
+      package: { type: string, required: false, default: "" }
+      gn_args: { type: string, required: false, default: "" }
+      build_minutes: { type: string, required: false, default: "" }
+      patch: { type: string, required: false, default: "" }
+      resume_run: { type: string, required: false, default: "" }
+    outputs:
+      done:
+        description: true when the build finished
+        value: ${{ jobs.stage.outputs.done }}
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    # silent-runs v2: every run step goes through the silent shell
+    shell: silent {0}
+
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      done: ${{ steps.build.outputs.done }}
+    env:
+      W: /opt/chromium
+      VERSION: ${{ inputs.version }}
+      TARGETS: ${{ inputs.targets }}
+      GN_ARGS: ${{ inputs.gn_args }}
+      PACKAGE: ${{ inputs.package }}
+      BUILD_MINUTES: ${{ inputs.build_minutes }}
+    steps:
+      - name: Silent logs
+        # silent-runs v2: later run steps keep their output in a private, encrypted log
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/silent-bin"; mkdir -p "$bin" "$RUNNER_TEMP/silent"
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) a=linux-amd64; sum=7df45a6cc87d4da11cc03a539a7470c15b1041ab2b396af088fe9990f7c79d50;;
+            macOS-ARM64) a=darwin-arm64; sum=cf79875bd5970dc2dac60c87fa50cee1ff1f9a41b0eb273f65e174aff37c367a;;
+            macOS-X64) a=darwin-amd64; sum=424e1d64438a730626540b2e01e98d132a64214442ca9465b3e82336d12e633e;;
+            *) echo "::error::silent logs: no age build for $RUNNER_OS-$RUNNER_ARCH"; exit 1;;
+          esac
+          curl -fsSL --retry 3 -o "$bin/age.tgz" "https://github.com/FiloSottile/age/releases/download/v1.2.1/age-v1.2.1-$a.tar.gz"
+          echo "$sum  $bin/age.tgz" | shasum -a 256 -c - >/dev/null
+          tar -xzf "$bin/age.tgz" -C "$bin" --strip-components=1 age/age
+          sudo tee /usr/local/bin/silent >/dev/null <<'SILENT'
+          #!/usr/bin/env bash
+          # silent: runs one workflow step with its output kept out of the public log. The output goes
+          # to $RUNNER_TEMP/silent/log, which the job's last step encrypts for the owner. Only masks,
+          # the workflow's own ::error::/::warning:: lines and the exit code reach the public log.
+          dir="$RUNNER_TEMP/silent"; mkdir -p "$dir"; log="$dir/log"; touch "$log"
+          start=$(wc -c <"$log")
+          printf '\n===== %s %s\n' "$(date -u +%FT%TZ)" "${GITHUB_ACTION:-step}" >>"$log"
+          GITHUB_STEP_SUMMARY="$dir/summary.md" bash --noprofile --norc -eo pipefail "$1" >>"$log" 2>&1
+          code=$?
+          tail -c +$((start + 1)) "$log" | awk '/^::add-mask::/ { print; next } /^::(error|warning|notice)[ :]/ { print substr($0, 1, 400) }'
+          echo "exit $code"
+          exit $code
+          SILENT
+          sudo chmod 755 /usr/local/bin/silent
+      - name: Check the inputs
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || { echo "::error::version must be a Chromium release tag"; exit 1; }
+          [[ "$TARGETS" =~ ^[A-Za-z0-9_./:\ -]+$ && "$TARGETS" != -* && "$TARGETS" != *" -"* ]] || { echo "::error::bad targets"; exit 1; }
+          [[ "$BUILD_MINUTES" =~ ^[0-9]+$ ]] && [ "$BUILD_MINUTES" -ge 1 ] && [ "$BUILD_MINUTES" -le 270 ] || { echo "::error::build_minutes must be 1-270"; exit 1; }
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo mkdir -p "$W"; sudo chown "$(id -u)" "$W"; df -h /
+      - name: Download the build state
+        if: inputs.stage > 1
+        uses: actions/download-artifact@v4
+        with:
+          name: hop-state-${{ inputs.stage - 1 }}
+          path: ${{ runner.temp }}/state
+      - name: Download the state of an earlier run
+        if: inputs.stage == 1 && inputs.resume_run != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hop-state-*
+          path: ${{ runner.temp }}/state-all
+          run-id: ${{ inputs.resume_run }}
+          github-token: ${{ github.token }}
+      - name: Check out Chromium
+        env:
+          PATCH: ${{ inputs.patch }}
+          ENV_AGE_KEY: ${{ secrets.ENV_AGE_KEY }}
+        run: |
+          cd "$W"
+          git clone -q --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          export PATH="$W/depot_tools:$PATH"
+          cat > .gclient <<'G'
+          solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git", "managed": False, "custom_deps": {}, "custom_vars": {}}]
+          target_os = ["linux"]
+          target_os_only = True
+          G
+          git -c advice.detachedHead=false clone -q --depth 1 --branch "$VERSION" https://chromium.googlesource.com/chromium/src.git src
+          sudo python3 src/build/install-build-deps.py --no-prompt --no-chromeos-fonts --no-arm --no-nacl > "$RUNNER_TEMP/deps.log" 2>&1 &
+          deps=$!
+          gclient sync --nohooks --no-history -D -j 16 > "$RUNNER_TEMP/sync.log" 2>&1 || { tail -50 "$RUNNER_TEMP/sync.log"; exit 1; }
+          wait "$deps" || { tail -50 "$RUNNER_TEMP/deps.log"; exit 1; }
+          gclient runhooks > "$RUNNER_TEMP/hooks.log" 2>&1 || { tail -50 "$RUNNER_TEMP/hooks.log"; exit 1; }
+          : > "$RUNNER_TEMP/user.patch"
+          if [ -n "$PATCH" ]; then
+            umask 077; printf '%s\n' "$ENV_AGE_KEY" > "$RUNNER_TEMP/k"
+            printf '%s\n' "$PATCH" | "$RUNNER_TEMP/silent-bin/age" -d -i "$RUNNER_TEMP/k" > "$RUNNER_TEMP/user.patch"
+            rm -f "$RUNNER_TEMP/k"; umask 022
+            git -C src apply --whitespace=nowarn "$RUNNER_TEMP/user.patch"
+          fi
+          # Ninja compares file times. Every hop checks out again, so give all inputs one fixed
+          # old time; the outputs carried over then stay newer than their inputs.
+          find src depot_tools -print0 | xargs -0 -P 4 -n 5000 touch -h -d '2020-01-01T00:00:00Z'
+          df -h /
+      - name: Restore the build state
+        if: inputs.stage > 1 || inputs.resume_run != ''
+        env:
+          CACHE_AGE_KEY: ${{ secrets.CACHE_AGE_KEY }}
+        run: |
+          f=$(find "$RUNNER_TEMP/state" "$RUNNER_TEMP/state-all" -name state.tar.zst.age 2>/dev/null | sort -V | tail -1)
+          [ -n "$f" ] || { echo "::error::no build state found"; exit 1; }
+          umask 077; printf '%s\n' "$CACHE_AGE_KEY" > "$RUNNER_TEMP/k"; umask 022
+          "$RUNNER_TEMP/silent-bin/age" -d -i "$RUNNER_TEMP/k" "$f" | zstd -d | tar -xpf - -C "$W/src"
+          rm -rf "$RUNNER_TEMP/k" "$RUNNER_TEMP/state" "$RUNNER_TEMP/state-all"
+          du -sh "$W/src/out/hop"
+      - name: Build
+        id: build
+        run: |
+          cd "$W/src"; export PATH="$W/depot_tools:$PATH"
+          id=$( { echo "$VERSION"; echo "$GN_ARGS"; cat "$RUNNER_TEMP/user.patch"; } | sha256sum | cut -d' ' -f1)
+          if [ -f out/hop/build.ninja ]; then
+            [ "$(cat out/hop/.hop-id)" = "$id" ] || { echo "::error::the saved state is for another version, GN args or patch"; exit 1; }
+          else
+            mkdir -p out/hop; printf '%s\n' "$GN_ARGS" | tr ';' '\n' > out/hop/args.gn
+            gn gen out/hop; echo "$id" > out/hop/.hop-id
+          fi
+          read -ra t <<< "$TARGETS"
+          left() { third_party/ninja/ninja -C out/hop -n "${t[@]}" | grep -oE '^\[[0-9]+/[0-9]+\]' | tail -1 || true; }
+          echo "HOP steps left at start: $(left)"
+          set +e
+          timeout -s INT -k 120 "${BUILD_MINUTES}m" third_party/ninja/ninja -C out/hop "${t[@]}" > "$RUNNER_TEMP/ninja.log" 2>&1
+          rc=$?
+          set -e
+          tail -60 "$RUNNER_TEMP/ninja.log" | cut -c1-600
+          echo "HOP ninja exit $rc"
+          if [ "$rc" = 0 ]; then echo "done=true" >> "$GITHUB_OUTPUT"
+          else echo "done=false" >> "$GITHUB_OUTPUT"; echo "HOP steps left at end: $(left)"; fi
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"; df -h /
+      - name: Pack the build state
+        id: pack
+        if: steps.build.outputs.done == 'false'
+        env:
+          CACHE_RECIPIENT: ${{ vars.CACHE_RECIPIENT }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/next"
+          tar --format=posix -C "$W/src" -cf - out/hop | zstd -q -T0 -3 | "$RUNNER_TEMP/silent-bin/age" -r "$CACHE_RECIPIENT" -o "$RUNNER_TEMP/next/state.tar.zst.age"
+          ls -lh "$RUNNER_TEMP/next"
+      - name: Hand over the build state
+        if: steps.pack.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hop-state-${{ inputs.stage }}
+          path: ${{ runner.temp }}/next/state.tar.zst.age
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
+      - name: Package the result
+        id: package
+        if: steps.build.outputs.done == 'true' && inputs.package != ''
+        env:
+          RESULT_RECIPIENT: ${{ vars.RESULT_RECIPIENT }}
+        run: |
+          cd "$W/src/out/hop"
+          "$W/depot_tools/gn" desc . "$PACKAGE" runtime_deps > "$RUNNER_TEMP/files"
+          tar -cf - -T "$RUNNER_TEMP/files" | zstd -q -T0 -3 | "$RUNNER_TEMP/silent-bin/age" -r "$RESULT_RECIPIENT" -o "$RUNNER_TEMP/build.tar.zst.age"
+          ls -lh "$RUNNER_TEMP/build.tar.zst.age"
+      - name: Upload the result
+        if: steps.package.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hop-build
+          path: ${{ runner.temp }}/build.tar.zst.age
+          compression-level: 0
+          retention-days: 3
+      - name: Report the outcome
+        env:
+          RC: ${{ steps.build.outputs.rc }}
+          LAST: ${{ inputs.last }}
+        run: |
+          case "$RC" in
+            0) echo finished;;
+            124) if [ "$LAST" = true ]; then echo "::error::unfinished after the last hop; continue it with --resume"; exit 1; fi;;
+            *) echo "::error::the build failed (ninja exit $RC)"; exit 1;;
+          esac
+      - name: Private log
+        # silent-runs v2: encrypt this job's step output for the owner (read it on inf with silent-log)
+        if: always()
+        shell: bash
+        env:
+          SILENT_LOG_RECIPIENT: ${{ vars.SILENT_LOG_RECIPIENT }}
+        run: |
+          d="$RUNNER_TEMP/silent"; mkdir -p "$d"; touch "$d/log"
+          if [ -f "$d/summary.md" ]; then { printf '\n===== step summaries\n'; cat "$d/summary.md"; } >>"$d/log"; fi
+          [ -x "$RUNNER_TEMP/silent-bin/age" ] && [ -n "$SILENT_LOG_RECIPIENT" ] || { echo "::warning::private log not encrypted (age or SILENT_LOG_RECIPIENT missing); it is discarded"; rm -rf "$d"; exit 0; }
+          tar -C "$d" -czf "$RUNNER_TEMP/silent-log.tgz" .
+          "$RUNNER_TEMP/silent-bin/age" -r "$SILENT_LOG_RECIPIENT" -o "$RUNNER_TEMP/silent-log.tgz.age" "$RUNNER_TEMP/silent-log.tgz"
+          rm -rf "$d" "$RUNNER_TEMP/silent-log.tgz"
+      - name: Upload private log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: silent-log-hop-${{ inputs.stage }}
+          path: ${{ runner.temp }}/silent-log.tgz.age
+          if-no-files-found: ignore
+          retention-days: 7
