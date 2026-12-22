@@ -48,6 +48,7 @@ jobs:
     secrets: inherit
     with:
       stage: 1
+      previous: 0
       last: false
       version: ${{ inputs.version }}
       targets: ${{ inputs.targets }}
@@ -63,6 +64,7 @@ jobs:
     secrets: inherit
     with:
       stage: 2
+      previous: 1
       last: false
       version: ${{ inputs.version }}
       targets: ${{ inputs.targets }}
@@ -77,6 +79,7 @@ jobs:
     secrets: inherit
     with:
       stage: 3
+      previous: 2
       last: false
       version: ${{ inputs.version }}
       targets: ${{ inputs.targets }}
@@ -91,6 +94,7 @@ jobs:
     secrets: inherit
     with:
       stage: 4
+      previous: 3
       last: false
       version: ${{ inputs.version }}
       targets: ${{ inputs.targets }}
@@ -105,6 +109,7 @@ jobs:
     secrets: inherit
     with:
       stage: 5
+      previous: 4
       last: false
       version: ${{ inputs.version }}
       targets: ${{ inputs.targets }}
@@ -119,6 +124,7 @@ jobs:
     secrets: inherit
     with:
       stage: 6
+      previous: 5
       last: true
       version: ${{ inputs.version }}
       targets: ${{ inputs.targets }}

@@ -3,6 +3,7 @@ on:
   workflow_call:
     inputs:
       stage: { type: number, required: true }
+      previous: { type: number, required: true }
       last: { type: boolean, required: true }
       version: { type: string, required: false, default: "" }
       targets: { type: string, required: false, default: "" }
@@ -80,7 +81,7 @@ jobs:
         if: inputs.stage > 1
         uses: actions/download-artifact@v4
         with:
-          name: hop-state-${{ inputs.stage - 1 }}
+          name: hop-state-${{ inputs.previous }}
           path: ${{ runner.temp }}/state
       - name: Download the state of an earlier run
         if: inputs.stage == 1 && inputs.resume_run != ''
